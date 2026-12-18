@@ -1,0 +1,33 @@
+FROM maven:3.9-eclipse-temurin-25-alpine AS builder
+WORKDIR /app
+COPY pom.xml .
+RUN mvn dependency:go-offline -q
+COPY src ./src
+RUN mvn -Paot package -DskipTests -q
+RUN java -Djarmode=tools -jar target/*.jar extract --destination target/extracted
+RUN cp target/extracted/spring-boot-lean*.jar target/extracted/app.jar
+
+FROM eclipse-temurin:25-jre-alpine AS aot
+WORKDIR /app
+COPY --from=builder /app/target/extracted ./extracted
+RUN cd extracted && \
+    java -Dspring.aot.enabled=true \
+    -XX:AOTCacheOutput=app.aot \
+    -XX:+UseG1GC \
+    -XX:MaxRAMPercentage=70.0 \
+    -XX:MaxGCPauseMillis=200 \
+    -XX:+UseCompactObjectHeaders \
+    -Dspring.context.exit=onRefresh \
+    -jar app.jar \
+    && test -s app.aot
+
+FROM eclipse-temurin:25-jre-alpine
+RUN addgroup -S app && adduser -S app -G app
+WORKDIR /app
+COPY --from=aot /app/extracted/app.jar ./app.jar
+COPY --from=aot /app/extracted/lib ./lib
+COPY --from=aot /app/extracted/app.aot ./app.aot
+RUN chown -R app:app /app
+USER app
+EXPOSE 8080
+ENTRYPOINT ["java", "-Dspring.aot.enabled=true", "-XX:AOTCache=app.aot", "-XX:+UseG1GC", "-XX:MaxRAMPercentage=70.0", "-XX:MaxGCPauseMillis=200", "-XX:+UseCompactObjectHeaders", "-jar", "app.jar"]

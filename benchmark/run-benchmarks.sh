@@ -15,9 +15,12 @@ cd "$PROJECT_DIR"
 
 # Help flag
 if [ "$1" = "--help" ] || [ "$1" = "-h" ] || [ "$1" = "help" ]; then
-  echo "Usage: $0 [jvm|native|go|rust|micronaut|crac|all|jvm,go,...]"
-  echo "  (no arg) or all : run jvm native go rust micronaut crac"
+  echo "Usage: $0 [jvm|jvm-classic|jvm-aot|jvm-aot-leyden|native|go|rust|micronaut|crac|all|jvm,go,...]"
+  echo "  (no arg) or all : run all JVM variants + native go rust micronaut crac"
+  echo "  jvm-classic     : JVM only (no AOT, no Leyden)"
   echo "  jvm             : JVM+Leyden only"
+  echo "  jvm-aot         : Spring AOT only (JVM)"
+  echo "  jvm-aot-leyden  : Spring AOT + Leyden (JVM)"
   echo "  native          : Native only"
   echo "  go              : Go only"
   echo "  rust            : Rust only"
@@ -27,29 +30,32 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ] || [ "$1" = "help" ]; then
   exit 0
 fi
 
+ALL_MODES="jvm-classic jvm jvm-aot jvm-aot-leyden native go rust micronaut crac"
+
 if [ $# -eq 0 ]; then
-  MODES="jvm native go rust micronaut crac"
+  MODES="$ALL_MODES"
 else
   # Join all args, replace commas with spaces to support both "jvm,go" and "jvm go" / "jvm native go"
   RAW_INPUT="$*"
   RAW_INPUT=$(echo "$RAW_INPUT" | tr ',' ' ')
   # If "all" appears anywhere, expand to full set
   if echo "$RAW_INPUT" | grep -qw "all"; then
-    MODES="jvm native go rust micronaut crac"
+    MODES="$ALL_MODES"
   else
     MODES=""
     for token in $RAW_INPUT; do
       case "$token" in
-        jvm|native|go|rust|micronaut|crac)
+        jvm-classic|jvm|jvm-aot|jvm-aot-leyden|native|go|rust|micronaut|crac)
           # avoid duplicates
-          if ! echo "$MODES" | grep -qw "$token"; then
-            MODES="$MODES $token"
-          fi
+          case " $MODES " in
+            *" $token "*) ;;
+            *) MODES="$MODES $token" ;;
+          esac
           ;;
         "")
           ;;
         *)
-          echo "Usage: $0 [jvm|native|go|rust|micronaut|crac|all|jvm,go,...]"
+          echo "Usage: $0 [jvm|jvm-classic|jvm-aot|jvm-aot-leyden|native|go|rust|micronaut|crac|all|jvm,go,...]"
           echo "Unknown mode: $token"
           exit 1
           ;;
@@ -57,7 +63,7 @@ else
     done
     MODES=$(echo "$MODES" | xargs)
     if [ -z "$MODES" ]; then
-      echo "Usage: $0 [jvm|native|go|rust|micronaut|crac|all|jvm,go,...]"
+      echo "Usage: $0 [jvm|jvm-classic|jvm-aot|jvm-aot-leyden|native|go|rust|micronaut|crac|all|jvm,go,...]"
       exit 1
     fi
   fi
@@ -65,6 +71,13 @@ fi
 
 echo "Modes: $MODES"
 echo ""
+
+has_mode() {
+  case " $MODES " in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 BENCH_START=$(date +%s)
 
@@ -409,56 +422,100 @@ echo "PostgreSQL ready (1000 rows)!"
 echo ""
 
 # ============================================================
-# JVM+Leyden Mode
+# Spring Boot JVM Modes
 # ============================================================
-if echo "$MODES" | grep -qw "jvm"; then
-echo "=== JVM+Leyden Mode ==="
-echo "Building Docker image spring-lean:jvm..."
-docker build -f Dockerfile.jvm -t spring-lean:jvm .
+run_spring_jvm_mode() {
+  local prefix="$1"
+  local label="$2"
+  local image="$3"
+  local dockerfile="$4"
+  local slug="$5"
 
-echo "Running container with memory limit 1g..."
-docker rm -f springlean-app 2>/dev/null || true
-START=$(date +%s%N)
-docker run -d --memory=1g --memory-swap=1g -p 8080:8080 --network springlean-net -e SPRING_DATASOURCE_URL=jdbc:postgresql://springlean-pg:5432/springlean --name springlean-app spring-lean:jvm > /dev/null
+  echo "=== ${label} Mode ==="
+  echo "Building Docker image ${image}..."
+  if ! docker build -f "$dockerfile" -t "$image" . 2>&1; then
+    echo "${label} build FAILED. Skipping ${label} benchmark."
+    echo ""
+    return 0
+  fi
 
-if ! wait_for_health; then
-  echo "JVM failed to start. Logs:"
-  docker logs springlean-app 2>&1 | tail -20 || true
+  echo "Running container with memory limit 1g..."
+  docker rm -f springlean-app 2>/dev/null || true
+  local start
+  start=$(date +%s%N)
+  docker run -d --memory=1g --memory-swap=1g -p 8080:8080 --network springlean-net -e SPRING_DATASOURCE_URL=jdbc:postgresql://springlean-pg:5432/springlean --name springlean-app "$image" > /dev/null
+
+  if ! wait_for_health; then
+    echo "${label} failed to start. Logs:"
+    docker logs springlean-app 2>&1 | tail -20 || true
+    docker rm -f springlean-app > /dev/null 2>&1 || true
+    echo ""
+    return 0
+  fi
+
+  local health_end
+  health_end=$(date +%s%N)
+  local health_ms=$(( (health_end - start) / 1000000 ))
+  local startup
+  startup=$(container_startup_ms springlean-app "Total startup in [0-9]+ms" || true)
+  if [ "$startup" = "n/a" ] || [ -z "$startup" ]; then startup=$(parse_spring_startup || true); fi
+  local mem_before
+  mem_before=$(measure_memory)
+  echo "Spring startup: ${startup} | Time-to-health: ${health_ms}ms | Memory: ${mem_before}"
+  warmup
+  # peak covers k6 only (not warmup)
+  local peak_pid
+  sample_peak_mem "/tmp/peak-${slug}.txt" & peak_pid=$! || true
+  run_k6 "$slug" || true
+  kill $peak_pid 2>/dev/null || true; wait $peak_pid 2>/dev/null || true
+  local peak
+  peak=$(cat "/tmp/peak-${slug}.txt" 2>/dev/null || echo "n/a")
+  if [ -z "$peak" ] || [ "$peak" = "0.0MiB" ]; then peak="n/a"; fi
+  local p90 p95
+  p90=$(parse_k6_p "/tmp/k6-${slug}.json" "90" 2>/dev/null || echo "n/a")
+  p95=$(parse_k6_p "/tmp/k6-${slug}.json" "95" 2>/dev/null || echo "n/a")
+  [ -z "$p90" ] && p90="n/a" || true
+  [ -z "$p95" ] && p95="n/a" || true
+  local mem_after mem_delta
+  mem_after=$(measure_memory)
+  mem_delta=$(calc_delta "$mem_before" "$mem_after")
+  echo "Memory before: $mem_before | after: $mem_after | delta: $mem_delta"
+  echo "Docker stats: $(docker stats --no-stream --format "{{.MemUsage}} ({{.MemPerc}})" springlean-app 2>/dev/null || echo "N/A")"
+
+  printf -v "${prefix}_SPRING" '%s' "$startup"
+  printf -v "${prefix}_HEALTH_MS" '%s' "$health_ms"
+  printf -v "${prefix}_MEM_BEFORE" '%s' "$mem_before"
+  printf -v "${prefix}_PEAK" '%s' "$peak"
+  printf -v "${prefix}_P90" '%s' "$p90"
+  printf -v "${prefix}_P95" '%s' "$p95"
+  printf -v "${prefix}_MEM_AFTER" '%s' "$mem_after"
+  printf -v "${prefix}_MEM_DELTA" '%s' "$mem_delta"
+
   docker rm -f springlean-app > /dev/null 2>&1 || true
-  exit 1
+  echo "${label} complete."
+  echo ""
+}
+
+if has_mode "jvm-classic"; then
+  run_spring_jvm_mode "JVM_CLASSIC" "JVM classic" "spring-lean:jvm-classic" "Dockerfile.jvm-classic" "jvm-classic"
 fi
 
-  HEALTH_END=$(date +%s%N)
-  JVM_HEALTH_MS=$(( (HEALTH_END - START) / 1000000 ))
-  JVM_SPRING=$(container_startup_ms springlean-app "Total startup in [0-9]+ms" || true)
-  if [ "$JVM_SPRING" = "n/a" ] || [ -z "$JVM_SPRING" ]; then JVM_SPRING=$(parse_spring_startup || true); fi || true
-  JVM_MEM_BEFORE=$(measure_memory)
-echo "Spring startup: ${JVM_SPRING} | Time-to-health: ${JVM_HEALTH_MS}ms | Memory: ${JVM_MEM_BEFORE}"
-warmup
-  # peak covers k6 only (not warmup)
-  sample_peak_mem /tmp/peak-jvm.txt & PEAK_PID=$! || true
-run_k6 jvm || true
-  kill $PEAK_PID 2>/dev/null || true; wait $PEAK_PID 2>/dev/null || true
-  JVM_PEAK=$(cat /tmp/peak-jvm.txt 2>/dev/null || echo "n/a"); if [ -z "$JVM_PEAK" ] || [ "$JVM_PEAK" = "0.0MiB" ]; then JVM_PEAK="n/a"; fi || true
-  JVM_P90=$(parse_k6_p "/tmp/k6-jvm.json" "90" 2>/dev/null || echo "n/a") || true
-JVM_P95=$(parse_k6_p "/tmp/k6-jvm.json" "95" 2>/dev/null || echo "n/a") || true
-[ -z "$JVM_P90" ] && JVM_P90="n/a" || true
-[ -z "$JVM_P95" ] && JVM_P95="n/a" || true
-JVM_MEM_AFTER=$(measure_memory)
-JVM_MEM_DELTA=$(calc_delta "$JVM_MEM_BEFORE" "$JVM_MEM_AFTER")
-echo "Memory before: $JVM_MEM_BEFORE | after: $JVM_MEM_AFTER | delta: $JVM_MEM_DELTA"
-JVM_MEM="$JVM_MEM_AFTER"
-# Also capture docker stats snapshot
-echo "Docker stats: $(docker stats --no-stream --format "{{.MemUsage}} ({{.MemPerc}})" springlean-app 2>/dev/null || echo "N/A")"
-docker rm -f springlean-app > /dev/null 2>&1 || true
-echo "JVM+Leyden complete."
-echo ""
+if has_mode "jvm"; then
+  run_spring_jvm_mode "JVM" "JVM+Leyden" "spring-lean:jvm" "Dockerfile.jvm" "jvm"
+fi
+
+if has_mode "jvm-aot"; then
+  run_spring_jvm_mode "JVM_AOT" "Spring AOT" "spring-lean:jvm-aot" "Dockerfile.jvm-aot" "jvm-aot"
+fi
+
+if has_mode "jvm-aot-leyden"; then
+  run_spring_jvm_mode "JVM_AOT_LEYDEN" "Spring AOT+Leyden" "spring-lean:jvm-aot-leyden" "Dockerfile.jvm-aot-leyden" "jvm-aot-leyden"
 fi
 
 # ============================================================
 # Native Mode
 # ============================================================
-if echo "$MODES" | grep -qw "native"; then
+if has_mode "native"; then
 echo "=== Native Mode ==="
 NATIVE_BUILD_START=$(date +%s)
 echo "Building native binary on host (needs 9GB, ~80s)..."
@@ -516,7 +573,7 @@ fi
 # ============================================================
 # Go Mode
 # ============================================================
-if echo "$MODES" | grep -qw "go"; then
+if has_mode "go"; then
 echo "=== Go Mode ==="
 echo "Building Docker image spring-lean:go..."
 if ! docker build -f go/Dockerfile -t spring-lean:go ./go 2>&1; then
@@ -564,7 +621,7 @@ fi
 # ============================================================
 # Rust Mode
 # ============================================================
-if echo "$MODES" | grep -qw "rust"; then
+if has_mode "rust"; then
 echo "=== Rust Mode ==="
 echo "Building Docker image spring-lean:rust..."
 if ! docker build -f rust/Dockerfile -t spring-lean:rust ./rust 2>&1; then
@@ -612,7 +669,7 @@ fi
 # ============================================================
 # Micronaut Mode
 # ============================================================
-if echo "$MODES" | grep -qw "micronaut"; then
+if has_mode "micronaut"; then
 echo "=== Micronaut Mode ==="
 echo "Building Docker image spring-lean:micronaut..."
 if ! docker build -f micronaut/Dockerfile -t spring-lean:micronaut ./micronaut 2>&1; then
@@ -660,7 +717,7 @@ fi
 # ============================================================
 # CRaC Mode
 # ============================================================
-if echo "$MODES" | grep -qw "crac"; then
+if has_mode "crac"; then
 echo "=== CRaC Mode ==="
 echo "Building Docker image spring-lean:crac..."
 if ! docker build -f Dockerfile.crac -t spring-lean:crac . 2>&1; then
@@ -722,14 +779,17 @@ fmt_mem_k6() {
   d=$(awk "BEGIN {printf \"%.0f\", $a - $b}" 2>/dev/null || echo "?")
   echo "$1 (+${d})"
 }
-printf "| %-22s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Mode" "Startup time" "Time-to-Health" "Memory (idle)" "Memory (peak)" "Memory (retained)" "P90" "P95"
+printf "| %-24s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Mode" "Startup time" "Time-to-Health" "Memory (idle)" "Memory (peak)" "Memory (retained)" "P90" "P95"
 printf "|%-24s|%-14s|%-16s|%-15s|%-15s|%-21s|%-9s|%-9s|\n" "------------------------" "--------------" "----------------" "---------------" "---------------" "---------------------" "---------" "---------"
-printf "| %-22s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Spring Boot (JVM+Leyden)" "${JVM_SPRING:-n/a}" "$(fmt_ms "${JVM_HEALTH_MS:-}")" "${JVM_MEM_BEFORE:-n/a}" "${JVM_PEAK:-n/a}" "$(fmt_mem_k6 "${JVM_MEM_AFTER:-}" "${JVM_MEM_BEFORE:-}")" "${JVM_P90:-n/a}" "${JVM_P95:-n/a}"
-printf "| %-22s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Spring Boot (Native)" "${NATIVE_SPRING:-n/a}" "$(fmt_ms "${NATIVE_HEALTH_MS:-}")" "${NATIVE_MEM_BEFORE:-n/a}" "${NATIVE_PEAK:-n/a}" "$(fmt_mem_k6 "${NATIVE_MEM_AFTER:-}" "${NATIVE_MEM_BEFORE:-}")" "${NATIVE_P90:-n/a}" "${NATIVE_P95:-n/a}"
-printf "| %-22s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Gin (Go)" "${GO_STARTUP:-n/a}" "$(fmt_ms "${GO_HEALTH_MS:-}")" "${GO_MEM_BEFORE:-n/a}" "${GO_PEAK:-n/a}" "$(fmt_mem_k6 "${GO_MEM_AFTER:-}" "${GO_MEM_BEFORE:-}")" "${GO_P90:-n/a}" "${GO_P95:-n/a}"
-printf "| %-22s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Axum (Rust)" "${RUST_STARTUP:-n/a}" "$(fmt_ms "${RUST_HEALTH_MS:-}")" "${RUST_MEM_BEFORE:-n/a}" "${RUST_PEAK:-n/a}" "$(fmt_mem_k6 "${RUST_MEM_AFTER:-}" "${RUST_MEM_BEFORE:-}")" "${RUST_P90:-n/a}" "${RUST_P95:-n/a}"
-printf "| %-22s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Micronaut" "${MICRONAUT_STARTUP:-n/a}" "$(fmt_ms "${MICRONAUT_HEALTH_MS:-}")" "${MICRONAUT_MEM_BEFORE:-n/a}" "${MICRONAUT_PEAK:-n/a}" "$(fmt_mem_k6 "${MICRONAUT_MEM_AFTER:-}" "${MICRONAUT_MEM_BEFORE:-}")" "${MICRONAUT_P90:-n/a}" "${MICRONAUT_P95:-n/a}"
-printf "| %-22s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Spring Boot (CRaC)" "${CRAC_STARTUP:-n/a}" "$(fmt_ms "${CRAC_HEALTH_MS:-}")" "${CRAC_MEM_BEFORE:-n/a}" "${CRAC_PEAK:-n/a}" "$(fmt_mem_k6 "${CRAC_MEM_AFTER:-}" "${CRAC_MEM_BEFORE:-}")" "${CRAC_P90:-n/a}" "${CRAC_P95:-n/a}"
+printf "| %-24s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Spring Boot (Classic)" "${JVM_CLASSIC_SPRING:-n/a}" "$(fmt_ms "${JVM_CLASSIC_HEALTH_MS:-}")" "${JVM_CLASSIC_MEM_BEFORE:-n/a}" "${JVM_CLASSIC_PEAK:-n/a}" "$(fmt_mem_k6 "${JVM_CLASSIC_MEM_AFTER:-}" "${JVM_CLASSIC_MEM_BEFORE:-}")" "${JVM_CLASSIC_P90:-n/a}" "${JVM_CLASSIC_P95:-n/a}"
+printf "| %-24s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Spring Boot (Spring AOT)" "${JVM_AOT_SPRING:-n/a}" "$(fmt_ms "${JVM_AOT_HEALTH_MS:-}")" "${JVM_AOT_MEM_BEFORE:-n/a}" "${JVM_AOT_PEAK:-n/a}" "$(fmt_mem_k6 "${JVM_AOT_MEM_AFTER:-}" "${JVM_AOT_MEM_BEFORE:-}")" "${JVM_AOT_P90:-n/a}" "${JVM_AOT_P95:-n/a}"
+printf "| %-24s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Spring Boot (JVM+Leyden)" "${JVM_SPRING:-n/a}" "$(fmt_ms "${JVM_HEALTH_MS:-}")" "${JVM_MEM_BEFORE:-n/a}" "${JVM_PEAK:-n/a}" "$(fmt_mem_k6 "${JVM_MEM_AFTER:-}" "${JVM_MEM_BEFORE:-}")" "${JVM_P90:-n/a}" "${JVM_P95:-n/a}"
+printf "| %-24s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Spring Boot (AOT+Leyden)" "${JVM_AOT_LEYDEN_SPRING:-n/a}" "$(fmt_ms "${JVM_AOT_LEYDEN_HEALTH_MS:-}")" "${JVM_AOT_LEYDEN_MEM_BEFORE:-n/a}" "${JVM_AOT_LEYDEN_PEAK:-n/a}" "$(fmt_mem_k6 "${JVM_AOT_LEYDEN_MEM_AFTER:-}" "${JVM_AOT_LEYDEN_MEM_BEFORE:-}")" "${JVM_AOT_LEYDEN_P90:-n/a}" "${JVM_AOT_LEYDEN_P95:-n/a}"
+printf "| %-24s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Micronaut" "${MICRONAUT_STARTUP:-n/a}" "$(fmt_ms "${MICRONAUT_HEALTH_MS:-}")" "${MICRONAUT_MEM_BEFORE:-n/a}" "${MICRONAUT_PEAK:-n/a}" "$(fmt_mem_k6 "${MICRONAUT_MEM_AFTER:-}" "${MICRONAUT_MEM_BEFORE:-}")" "${MICRONAUT_P90:-n/a}" "${MICRONAUT_P95:-n/a}"
+printf "| %-24s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Spring Boot (CRaC)" "${CRAC_STARTUP:-n/a}" "$(fmt_ms "${CRAC_HEALTH_MS:-}")" "${CRAC_MEM_BEFORE:-n/a}" "${CRAC_PEAK:-n/a}" "$(fmt_mem_k6 "${CRAC_MEM_AFTER:-}" "${CRAC_MEM_BEFORE:-}")" "${CRAC_P90:-n/a}" "${CRAC_P95:-n/a}"
+printf "| %-24s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Spring Boot (Native)" "${NATIVE_SPRING:-n/a}" "$(fmt_ms "${NATIVE_HEALTH_MS:-}")" "${NATIVE_MEM_BEFORE:-n/a}" "${NATIVE_PEAK:-n/a}" "$(fmt_mem_k6 "${NATIVE_MEM_AFTER:-}" "${NATIVE_MEM_BEFORE:-}")" "${NATIVE_P90:-n/a}" "${NATIVE_P95:-n/a}"
+printf "| %-24s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Gin (Go)" "${GO_STARTUP:-n/a}" "$(fmt_ms "${GO_HEALTH_MS:-}")" "${GO_MEM_BEFORE:-n/a}" "${GO_PEAK:-n/a}" "$(fmt_mem_k6 "${GO_MEM_AFTER:-}" "${GO_MEM_BEFORE:-}")" "${GO_P90:-n/a}" "${GO_P95:-n/a}"
+printf "| %-24s | %-12s | %-14s | %-13s | %-13s | %-19s | %-7s | %-7s |\n" "Axum (Rust)" "${RUST_STARTUP:-n/a}" "$(fmt_ms "${RUST_HEALTH_MS:-}")" "${RUST_MEM_BEFORE:-n/a}" "${RUST_PEAK:-n/a}" "$(fmt_mem_k6 "${RUST_MEM_AFTER:-}" "${RUST_MEM_BEFORE:-}")" "${RUST_P90:-n/a}" "${RUST_P95:-n/a}"
 
 # Endurance summary
 BENCH_END=$(date +%s)
@@ -743,7 +803,10 @@ if [ -n "${NATIVE_BUILD_TIME:-}" ]; then
   echo "Native build time: ${NATIVE_BUILD_TIME}"
 fi
 echo "Memory endurance (RSS before -> after k6):"
-echo "  JVM+Leyden: ${JVM_MEM_BEFORE:-N/A} -> ${JVM_PEAK:-N/A} (peak) -> ${JVM_MEM_AFTER:-N/A} (delta: ${JVM_MEM_DELTA:-N/A})"
+echo "  JVM classic : ${JVM_CLASSIC_MEM_BEFORE:-N/A} -> ${JVM_CLASSIC_PEAK:-N/A} (peak) -> ${JVM_CLASSIC_MEM_AFTER:-N/A} (delta: ${JVM_CLASSIC_MEM_DELTA:-N/A})"
+echo "  JVM+Leyden  : ${JVM_MEM_BEFORE:-N/A} -> ${JVM_PEAK:-N/A} (peak) -> ${JVM_MEM_AFTER:-N/A} (delta: ${JVM_MEM_DELTA:-N/A})"
+echo "  Spring AOT  : ${JVM_AOT_MEM_BEFORE:-N/A} -> ${JVM_AOT_PEAK:-N/A} (peak) -> ${JVM_AOT_MEM_AFTER:-N/A} (delta: ${JVM_AOT_MEM_DELTA:-N/A})"
+echo "  AOT+Leyden  : ${JVM_AOT_LEYDEN_MEM_BEFORE:-N/A} -> ${JVM_AOT_LEYDEN_PEAK:-N/A} (peak) -> ${JVM_AOT_LEYDEN_MEM_AFTER:-N/A} (delta: ${JVM_AOT_LEYDEN_MEM_DELTA:-N/A})"
 echo "  Native    : ${NATIVE_MEM_BEFORE:-N/A} -> ${NATIVE_PEAK:-N/A} (peak) -> ${NATIVE_MEM_AFTER:-N/A} (delta: ${NATIVE_MEM_DELTA:-N/A})"
 echo "  Go        : ${GO_MEM_BEFORE:-N/A} -> ${GO_PEAK:-N/A} (peak) -> ${GO_MEM_AFTER:-N/A} (delta: ${GO_MEM_DELTA:-N/A})"
 echo "  Rust      : ${RUST_MEM_BEFORE:-N/A} -> ${RUST_PEAK:-N/A} (peak) -> ${RUST_MEM_AFTER:-N/A} (delta: ${RUST_MEM_DELTA:-N/A})"
